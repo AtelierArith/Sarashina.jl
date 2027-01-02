@@ -193,6 +193,8 @@ function image_part(bytes::AbstractVector{UInt8})
     return (type = "image_url", image_url = (url = "data:$mime;base64,$(base64encode(bytes))",))
 end
 
+include("streaming.jl")
+
 # Chat Completions
 function _chat_payload(model, messages; reasoning_effort, max_completion_tokens = nothing, extra...)
     thinking = model in (MODELS.mini_thinking, MODELS.nano_thinking)
@@ -243,22 +245,6 @@ function chat(c::Client, messages; model::AbstractString = MODELS.mini_thinking,
     return _parse(_post_json(c, "/v1/chat/completions", payload))
 end
 
-function _stream(f, c, path, payload)
-    result = nothing
-    opts = c.read_idle_timeout === nothing ? (;) : (; read_idle_timeout = c.read_idle_timeout)
-    HTTP.open("POST", c.base_url * path, _headers(c);
-              status_exception = false, opts...) do io
-        write(io, JSON.json(payload))
-        HTTP.closewrite(io)
-        resp = HTTP.startread(io)
-        if !(200 <= resp.status < 300)
-            throw(SarashinaError(resp.status, _error_message(read(io))))
-        end
-        result = f(io)
-    end
-    return result
-end
-
 """
     chat_stream(f, client, messages; model, reasoning_effort, kwargs...)
 
@@ -272,12 +258,10 @@ function chat_stream(f, c::Client, messages; model::AbstractString = MODELS.mini
     payload["stream"] = true
     out = IOBuffer()
     _stream(c, "/v1/chat/completions", payload) do io
-        while !eof(io)
-            line = strip(readline(io))
-            startswith(line, "data:") || continue
-            data = strip(line[6:end])
+        while true
+            data = _next_sse_data(io)
+            data === nothing && break
             data == "[DONE]" && break
-            isempty(data) && continue
             chunk = JSON.parse(data; dicttype = Dict{String,Any})
             f(chunk)
             for ch in get(chunk, "choices", Any[])
@@ -682,11 +666,9 @@ function speak_stream(f, c::Client, text::AbstractString; stream_format = "sse",
             end
             return nothing
         end
-        while !eof(io)
-            line = strip(readline(io))
-            startswith(line, "data:") || continue
-            data = strip(line[6:end])
-            isempty(data) && continue
+        while true
+            data = _next_sse_data(io)
+            data === nothing && break
             event = JSON.parse(data; dicttype = Dict{String,Any})
             kind = event["type"]
             if kind == "speech.audio.delta"

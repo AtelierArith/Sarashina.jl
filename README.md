@@ -69,7 +69,11 @@ chat(c, "17 * 23 は？"; reasoning_effort = "low")
 
 # ストリーミング
 chat_stream(c, "自己紹介して"; model = MODELS.nano) do chunk
-    # chunk は SSE の各チャンク(Dict)
+    # 使用量だけを含むチャンクでは choices が空になる
+    for choice in get(chunk, "choices", [])
+        text = get(choice["delta"], "content", nothing)
+        text isa AbstractString && print(text)
+    end
 end
 
 # Function Calling / Structured Outputs は kwargs でそのまま渡せる
@@ -100,6 +104,10 @@ translate(c, "The results will be published next week."; source_lang = "en", tar
 speak(c, "こんにちは。"; voice = "ja_f_1", response_format = "wav", path = "hello.wav")
 transcribe(c, "hello.wav"; keywords = ["Sarashina"])
 ```
+
+`chat_stream` と `speak_stream`（`stream_format="sse"`）は、複数の `data:` 行に分かれた JSON を
+1 件のイベントとして読み取ります。`chat_stream` は使用量だけのイベントも `Dict` としてコールバックに渡します。
+`speak_stream` はデコード済みの音声だけをコールバックに渡し、完了時に使用量を返します。
 
 ## API 一覧
 

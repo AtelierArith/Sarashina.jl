@@ -100,6 +100,16 @@ client = Client(api_key = "test-key", base_url = "http://127.0.0.1:$port/", max_
         with_mock(req -> HTTP.Response(200, ["Content-Type" => "text/event-stream"], sse_crlf)) do
             @test chat_stream(client, "hi"; model = MODELS.nano) == "OK"   # no do-block: identity
         end
+        multiline = join([
+            "data:", "", "event: message", "data: {\"choices\":",
+            ": keep-alive", "data:[{\"delta\":{\"content\":\"東京\"}}]}",
+            "", "data: [DONE]", "", "data: ignored", "",
+        ], "\r\n")
+        with_mock(req -> HTTP.Response(200, multiline)) do
+            chunks = Any[]
+            @test chat_stream(chunk -> push!(chunks, chunk), client, "hi") == "東京"
+            @test length(chunks) == 1
+        end
         # a stream with no content deltas returns an empty String
         sse_empty = join(["data: " * JSON.json(Dict("choices" => [], "usage" => Dict("total_tokens" => 1))),
                           "data: [DONE]", ""], "\n\n")
@@ -280,6 +290,14 @@ client = Client(api_key = "test-key", base_url = "http://127.0.0.1:$port/", max_
             @test take!(out) == UInt8[1,2,1,2]
             @test usage["total_tokens"] == 42
             @test last_json()["stream_format"] == "sse"
+        end
+        # The final event can end at EOF without a trailing blank line.
+        multiline = "data: {\"type\":\"speech.audio.done\",\ndata: \"usage\":{\"total_tokens\":7}}"
+        with_mock(req -> HTTP.Response(200, delta * multiline)) do
+            chunks = Vector{UInt8}[]
+            usage = speak_stream(bytes -> push!(chunks, bytes), client, "こんにちは")
+            @test chunks == [UInt8[1, 2]]
+            @test usage["total_tokens"] == 7
         end
         with_mock(req -> HTTP.Response(200, UInt8[2,3,4])) do
             out = IOBuffer()
