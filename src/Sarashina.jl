@@ -1,12 +1,14 @@
 module Sarashina
 
+using Base64
+using Unicode
 using DotEnv
 using HTTP
 using JSON
 
 export Client, SarashinaError
 export chat, chat_stream, content, guard, embed, rerank, translate, transcribe, speak, list_models
-export MODELS
+export MODELS, image_part, speak_stream
 
 # ---------------------------------------------------------------------------
 # Models (https://docs.sarashina.ai/models)
@@ -17,10 +19,11 @@ Model IDs offered by Sarashina API, keyed by a short symbol.
 """
 const MODELS = (
     mini_thinking = "sarashina3.2-mini-thinking",
-    mini = "sarashina3-mini",   # deprecated: scheduled to end on/after 2026-11-27
+    nano_thinking = "sarashina3.2v-nano-thinking",
     nano = "sarashina3-nano",
     guard = "sarashina3-guard",
     embedding = "sarashina3-embedding",
+    embedding_v = "sarashina3.2v-embedding",
     rerank = "sarashina3-rerank",
     translate = "sarashina3.2-translate",
     asr = "sarashina3.2-asr",
@@ -75,7 +78,7 @@ loaded with DotEnv.jl.
 
 Requests are retried up to `max_retries` times on `429` (waiting for the number of seconds in
 the `Retry-After` header, at most $(MAX_RETRY_AFTER) s) and on `500`/`502`/`503`/`504`
-(exponential backoff: 1, 2, 4, ... up to $(MAX_BACKOFF) s). Streaming (`chat_stream`) is not
+(exponential backoff: 1, 2, 4, ... up to $(MAX_BACKOFF) s). Streaming (`chat_stream`, `speak_stream`) is not
 retried; handle retries there in the caller.
 
 `read_idle_timeout` is the number of seconds without incoming data after which a request
@@ -165,22 +168,54 @@ function _check_in(name, value, allowed)
     value in allowed || throw(ArgumentError("$name must be one of $(join(allowed, ", ")); got $(repr(value))"))
 end
 
+_field(x::NamedTuple, key) = get(x, key, nothing)
+_field(x::AbstractDict, key) = get(x, String(key), get(x, key, nothing))
+_field(x, key) = nothing
+
 _messages(prompt::AbstractString) = [Dict("role" => "user", "content" => prompt)]
 _messages(msgs::AbstractVector) = msgs
 
-function _warn_deprecated(model)
-    model == MODELS.mini &&
-        @warn "sarashina3-mini is scheduled to be retired on/after 2026-11-27; use sarashina3.2-mini-thinking" maxlog = 1
+"""
+    image_part(image)
+
+Build a chat or embedding content part from a local PNG/JPEG path or byte vector.
+The API checks image dimensions and aspect ratio.
+"""
+image_part(path::AbstractString) = image_part(read(path))
+function image_part(bytes::AbstractVector{UInt8})
+    mime = if length(bytes) >= 8 && bytes[1:8] == UInt8[0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10]
+        "image/png"
+    elseif length(bytes) >= 3 && bytes[1:3] == UInt8[0xff, 0xd8, 0xff]
+        "image/jpeg"
+    else
+        throw(ArgumentError("expected PNG or JPEG bytes"))
+    end
+    return (type = "image_url", image_url = (url = "data:$mime;base64,$(base64encode(bytes))",))
 end
 
-# ---------------------------------------------------------------------------
-# Chat Completions (sarashina3.2-mini-thinking / sarashina3-mini / sarashina3-nano)
-# ---------------------------------------------------------------------------
-
-function _chat_payload(model, messages; reasoning_effort, extra...)
-    _warn_deprecated(model)
+# Chat Completions
+function _chat_payload(model, messages; reasoning_effort, max_completion_tokens = nothing, extra...)
+    thinking = model in (MODELS.mini_thinking, MODELS.nano_thinking)
     payload = Dict{String,Any}("model" => model, "messages" => _messages(messages))
+    if model == MODELS.nano_thinking
+        images = 0
+        for msg in payload["messages"]
+            parts = _field(msg, :content)
+            parts isa AbstractVector || continue
+            _field(msg, :role) == "user" || throw(ArgumentError("content arrays require a user message"))
+            images += count(part -> _field(part, :type) == "image_url", parts)
+        end
+        images <= 1 || throw(ArgumentError("at most one image per chat request"))
+    end
+    if max_completion_tokens !== nothing
+        limit = thinking ? 32768 : 8000
+        max_completion_tokens isa Integer && !(max_completion_tokens isa Bool) &&
+            1 <= max_completion_tokens <= limit ||
+            throw(ArgumentError("max_completion_tokens must be an integer in 1:$limit"))
+        payload["max_completion_tokens"] = max_completion_tokens
+    end
     if reasoning_effort !== nothing
+        thinking || throw(ArgumentError("reasoning_effort requires a thinking model"))
         _check_in("reasoning_effort", reasoning_effort, REASONING_EFFORTS)
         payload["reasoning_effort"] = reasoning_effort
     end
@@ -194,17 +229,34 @@ end
     chat(client, messages; model=MODELS.mini_thinking, reasoning_effort=nothing, kwargs...)
 
 POST `/v1/chat/completions`. `messages` is a prompt `String` or a vector of
-`Dict("role"=>..., "content"=>...)`. Extra keyword arguments (`temperature`, `max_tokens`,
+`Dict("role"=>..., "content"=>...)`. Extra keyword arguments (`temperature`, `max_completion_tokens`,
 `tools`, `tool_choice`, `response_format`, ...) are passed through to the request body.
 Returns the parsed response `Dict`; the answer is
 `resp["choices"][1]["message"]["content"]` (see also [`content`](@ref)).
 
-`reasoning_effort` (`"low"`, `"medium"`, `"high"`) is meaningful for `sarashina3.2-mini-thinking`.
+`reasoning_effort` (`"low"`, `"medium"`, `"high"`) requires `MODELS.mini_thinking` or
+`MODELS.nano_thinking`. The latter accepts a user content array with one [`image_part`](@ref).
 """
 function chat(c::Client, messages; model::AbstractString = MODELS.mini_thinking,
               reasoning_effort = nothing, kwargs...)
     payload = _chat_payload(model, messages; reasoning_effort, kwargs...)
     return _parse(_post_json(c, "/v1/chat/completions", payload))
+end
+
+function _stream(f, c, path, payload)
+    result = nothing
+    opts = c.read_idle_timeout === nothing ? (;) : (; read_idle_timeout = c.read_idle_timeout)
+    HTTP.open("POST", c.base_url * path, _headers(c);
+              status_exception = false, opts...) do io
+        write(io, JSON.json(payload))
+        HTTP.closewrite(io)
+        resp = HTTP.startread(io)
+        if !(200 <= resp.status < 300)
+            throw(SarashinaError(resp.status, _error_message(read(io))))
+        end
+        result = f(io)
+    end
+    return result
 end
 
 """
@@ -219,15 +271,7 @@ function chat_stream(f, c::Client, messages; model::AbstractString = MODELS.mini
     payload = _chat_payload(model, messages; reasoning_effort, kwargs...)
     payload["stream"] = true
     out = IOBuffer()
-    opts = c.read_idle_timeout === nothing ? (;) : (; read_idle_timeout = c.read_idle_timeout)
-    HTTP.open("POST", c.base_url * "/v1/chat/completions", _headers(c);
-              status_exception = false, opts...) do io
-        write(io, JSON.json(payload))
-        HTTP.closewrite(io)
-        resp = HTTP.startread(io)
-        if !(200 <= resp.status < 300)
-            throw(SarashinaError(resp.status, _error_message(read(io))))
-        end
+    _stream(c, "/v1/chat/completions", payload) do io
         while !eof(io)
             line = strip(readline(io))
             startswith(line, "data:") || continue
@@ -266,7 +310,6 @@ Safety classification with `sarashina3-guard` (via `/v1/chat/completions`). The 
 "安全", or "有害" followed by a newline and category codes such as `T8, T9` (T1–T12).
 Returns `(safe::Bool, categories::Vector{String}, raw::String)`. To judge a whole conversation,
 pass a vector of messages instead of a `String`. `tools`/`tool_choice` are unsupported by Guard.
-Guard is limited to 6 RPM.
 """
 function guard(c::Client, text; role::AbstractString = "user", kwargs...)
     msgs = text isa AbstractString ? [Dict("role" => role, "content" => text)] : text
@@ -285,24 +328,45 @@ function _parse_guard(raw::AbstractString)
 end
 
 # ---------------------------------------------------------------------------
-# Embeddings (sarashina3-embedding)
+# Embeddings
 # ---------------------------------------------------------------------------
 
 """
-    embed(client, text; task_type, model=MODELS.embedding) -> Vector{Float64}
+    embed(client, input; task_type, model=MODELS.embedding)
 
-POST `/v1/embeddings`. One text per request (up to 8,000 tokens); returns a 1536-dim vector.
+POST `/v1/embeddings`. Returns one Float64 vector for a single input, or a vector
+of vectors in input order for a batch. The default model accepts one string (1536
+dimensions). `MODELS.embedding_v` accepts strings, objects with a `content` array
+(up to one [`image_part`](@ref)), or batches of 1–64 such inputs (2560 dimensions).
+Each input is limited to 8,000 tokens.
 `task_type` is required: $(join(EMBEDDING_TASK_TYPES, ", ")).
 """
-function embed(c::Client, text::AbstractString; task_type::AbstractString,
+function embed(c::Client, input; task_type::AbstractString,
                model::AbstractString = MODELS.embedding, kwargs...)
     _check_in("task_type", task_type, EMBEDDING_TASK_TYPES)
-    payload = Dict{String,Any}("model" => model, "input" => text, "task_type" => task_type)
+    batch = input isa AbstractVector
+    if !(input isa AbstractString)
+        model == MODELS.embedding_v || throw(ArgumentError("structured or batch input requires MODELS.embedding_v"))
+        batch && !(1 <= length(input) <= 64) && throw(ArgumentError("expected 1 to 64 inputs"))
+        for item in (batch ? input : (input,))
+            item isa AbstractString && continue
+            parts = _field(item, :content)
+            parts isa AbstractVector && !isempty(parts) || throw(ArgumentError("expected a nonempty content array"))
+            count(part -> _field(part, :type) == "image_url", parts) <= 1 ||
+                throw(ArgumentError("at most one image per embedding input"))
+        end
+    end
+    payload = Dict{String,Any}("model" => model, "input" => input, "task_type" => task_type)
     for (k, v) in kwargs
         payload[String(k)] = v
     end
     resp = _parse(_post_json(c, "/v1/embeddings", payload))
-    return Float64.(resp["data"][1]["embedding"])
+    data = resp["data"]
+    batch || return Float64.(only(data)["embedding"])
+    sort!(data; by = row -> row["index"])
+    [row["index"] for row in data] == 0:(length(input) - 1) ||
+        error("embedding response indices do not match the inputs")
+    return [Float64.(row["embedding"]) for row in data]
 end
 
 # ---------------------------------------------------------------------------
@@ -497,19 +561,45 @@ end
 # ASR (sarashina3.2-asr)
 # ---------------------------------------------------------------------------
 
+function _asr_words(value, name)
+    words = if value isa AbstractString
+        try
+            JSON.parse(value)
+        catch e
+            e isa ArgumentError || rethrow()
+            split(replace(value, "\r\n" => "\n"), [',', '\n'])
+        end
+    else
+        collect(value)
+    end
+    words isa AbstractVector && 1 <= length(words) <= 200 ||
+        throw(ArgumentError("$name requires 1 to 200 strings"))
+    return map(words) do word
+        word isa AbstractString || throw(ArgumentError("$name requires strings"))
+        if name == "keyword_readings"
+            word = lstrip(Unicode.normalize(word, :NFC))
+            occursin(r"^[ァ-ヺー・ 　]+\z", word) ||
+                throw(ArgumentError("keyword_readings must use full-width katakana"))
+        end
+        1 <= length(word) <= 64 || throw(ArgumentError("$name entries must be 1 to 64 characters"))
+        word
+    end
+end
+
 """
-    transcribe(client, wav; response_format="json", keywords=nothing, biasing_threshold=nothing)
+    transcribe(client, wav; response_format="json", keywords=nothing, keyword_readings=nothing, biasing_threshold=nothing)
 
 POST `/v1/audio/transcriptions` (multipart). `wav` is a path or the raw bytes of a WAV file
 (0.1–60 s, at most 2 MiB after conversion). The API requires 16 kHz, 16-bit PCM, mono; other
 WAV layouts (24 kHz TTS output, stereo, 8/24/32-bit PCM, 32-bit float) are converted
-automatically. `keywords` (a vector of strings) biases recognition toward proper nouns.
+automatically. Supply `keywords` and optional matching katakana `keyword_readings`
+as vectors, JSON arrays, or comma/newline-separated strings.
 Returns the transcript `String` for `json` and `text`, or the full `Dict`
 (`text`, `language`, `duration`) for `verbose_json`.
 """
 function transcribe(c::Client, wav::Union{AbstractString,AbstractVector{UInt8}};
                     model::AbstractString = MODELS.asr, response_format::AbstractString = "json",
-                    keywords = nothing, biasing_threshold = nothing)
+                    keywords = nothing, keyword_readings = nothing, biasing_threshold = nothing)
     _check_in("response_format", response_format, ASR_FORMATS)
     bytes = _to_asr_wav(Vector{UInt8}(wav isa AbstractString ? read(wav) : wav))
     length(bytes) <= 2 * 1024 * 1024 || throw(ArgumentError("audio must be at most 2 MiB"))
@@ -518,10 +608,18 @@ function transcribe(c::Client, wav::Union{AbstractString,AbstractVector{UInt8}};
         "model" => model,
         "response_format" => response_format,
     ]
-    if keywords !== nothing
-        push!(fields, "keywords" => keywords isa AbstractString ? keywords : JSON.json(collect(String, keywords)))
+    words = keywords === nothing ? String[] : _asr_words(keywords, "keywords")
+    isempty(words) || push!(fields, "keywords" => JSON.json(words))
+    if keyword_readings !== nothing
+        readings = _asr_words(keyword_readings, "keyword_readings")
+        length(readings) == length(words) ||
+            throw(ArgumentError("supply one keyword_reading per keyword"))
+        push!(fields, "keyword_readings" => JSON.json(readings))
     end
-    biasing_threshold === nothing || push!(fields, "biasing_threshold" => string(biasing_threshold))
+    if biasing_threshold !== nothing
+        0 < biasing_threshold <= 1 || throw(ArgumentError("biasing_threshold must be in (0, 1]"))
+        push!(fields, "biasing_threshold" => string(biasing_threshold))
+    end
     form = HTTP.Form(Dict(fields))
     resp = _request(c, "POST", "/v1/audio/transcriptions", form, _headers(c; json = false))
     response_format == "text" && return String(copy(resp.body))
@@ -533,16 +631,9 @@ end
 # TTS (sarashina3.2-tts)
 # ---------------------------------------------------------------------------
 
-"""
-    speak(client, text; voice="ja_f_1", response_format="wav", speed=nothing, seed=nothing, path=nothing)
-
-POST `/v1/audio/speech` (2–700 characters). Returns the audio bytes; if `path` is given, also
-writes them there and returns `path`. `voice`: $(join(TTS_VOICES, ", ")). `response_format`:
-$(join(TTS_FORMATS, ", ")). `speed` is in 0.25–4.0. Note: TTS is limited to 6 RPM.
-"""
-function speak(c::Client, text::AbstractString; voice::AbstractString = "ja_f_1",
-               response_format::AbstractString = "wav", speed = nothing, seed = nothing,
-               path::Union{Nothing,AbstractString} = nothing, model::AbstractString = MODELS.tts)
+function _speech_payload(text; voice::AbstractString = "ja_f_1",
+                         response_format::AbstractString = "wav", speed = nothing,
+                         seed = nothing, model::AbstractString = MODELS.tts)
     2 <= length(text) <= 700 || throw(ArgumentError("text must be 2 to 700 characters"))
     _check_in("voice", voice, TTS_VOICES)
     _check_in("response_format", response_format, TTS_FORMATS)
@@ -553,10 +644,61 @@ function speak(c::Client, text::AbstractString; voice::AbstractString = "ja_f_1"
         payload["speed"] = speed
     end
     seed === nothing || (payload["seed"] = seed)
+    return payload
+end
+
+"""
+    speak(client, text; voice="ja_f_1", response_format="wav", speed=nothing, seed=nothing, path=nothing)
+
+POST `/v1/audio/speech` (2–700 characters). Returns the audio bytes; if `path` is given, also
+writes them there and returns `path`. `voice`: $(join(TTS_VOICES, ", ")). `response_format`:
+$(join(TTS_FORMATS, ", ")). `speed` is in 0.25–4.0.
+"""
+function speak(c::Client, text::AbstractString; path::Union{Nothing,AbstractString} = nothing, kwargs...)
+    payload = _speech_payload(text; kwargs...)
     audio = copy(_post_json(c, "/v1/audio/speech", payload).body)
     path === nothing && return audio
     write(path, audio)
     return path
+end
+
+"""
+    speak_stream(f, client, text; stream_format="sse", response_format="wav", kwargs...)
+
+Call `f(bytes)` for each audio chunk (WAV or PCM), without retries. Accepts the
+voice, speed, seed and model options of [`speak`](@ref). Returns the final usage
+object for SSE, or `nothing` for raw `stream_format="audio"`.
+"""
+function speak_stream(f, c::Client, text::AbstractString; stream_format = "sse", kwargs...)
+    _check_in("stream_format", stream_format, ("sse", "audio"))
+    payload = _speech_payload(text; kwargs...)
+    _check_in("response_format", payload["response_format"], ("wav", "pcm"))
+    payload["stream_format"] = stream_format
+    return _stream(c, "/v1/audio/speech", payload) do io
+        if stream_format == "audio"
+            while !eof(io)
+                bytes = readavailable(io)
+                isempty(bytes) || f(bytes)
+            end
+            return nothing
+        end
+        while !eof(io)
+            line = strip(readline(io))
+            startswith(line, "data:") || continue
+            data = strip(line[6:end])
+            isempty(data) && continue
+            event = JSON.parse(data; dicttype = Dict{String,Any})
+            kind = event["type"]
+            if kind == "speech.audio.delta"
+                f(base64decode(event["audio"]))
+            elseif kind == "speech.audio.done"
+                return get(event, "usage", nothing)
+            elseif kind == "speech.audio.error"
+                error("speech.audio.error: ", get(event, "message", get(event, "error", "generation failed")))
+            end
+        end
+        error("audio stream ended before speech.audio.done")
+    end
 end
 
 # ---------------------------------------------------------------------------

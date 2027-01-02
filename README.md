@@ -1,7 +1,7 @@
 # Sarashina.jl
 
 [Sarashina API](https://docs.sarashina.ai/) (SB Intuitions) の非公式 Julia クライアント。
-[docs.sarashina.ai/models](https://docs.sarashina.ai/models) に載っている全 9 モデルを扱えます。
+[docs.sarashina.ai/models](https://docs.sarashina.ai/models) に載っている全 10 モデルを扱えます。
 
 > **このパッケージは Claude Sonnet 5.5 (`claude-sonnet-5-5`) が [Claude Code](https://claude.com/claude-code) 上で作成しました。**
 > 実装・テスト・`AGENTS.md` は、Sarashina の公式ドキュメントを読みながら Claude Sonnet 5.5 が書き、
@@ -11,16 +11,33 @@
 
 | モデル | 関数 |
 |---|---|
-| `sarashina3.2-mini-thinking` / `sarashina3-mini` / `sarashina3-nano` | `chat`, `chat_stream`, `content` |
+| `sarashina3.2-mini-thinking` / `sarashina3.2v-nano-thinking` / `sarashina3-nano` | `chat`, `chat_stream`, `content`, `image_part` |
 | `sarashina3-guard` | `guard` |
-| `sarashina3-embedding` | `embed` |
+| `sarashina3-embedding` / `sarashina3.2v-embedding` | `embed`, `image_part` |
 | `sarashina3-rerank` | `rerank` |
 | `sarashina3.2-translate` | `translate` |
 | `sarashina3.2-asr` | `transcribe` |
-| `sarashina3.2-tts` | `speak` |
+| `sarashina3.2-tts` | `speak`, `speak_stream` |
 
 モデル ID は `Sarashina.MODELS`、API が返す一覧は `list_models(client)` で取得できます。
-`sarashina3-mini` は 2026-11-27 以降に提供終了予定のため、使うと警告が出ます。
+公式一覧から外れた `MODELS.mini` は削除しました。移行先は `MODELS.mini_thinking` です。
+翻訳モデルは `list_models` の応答には含まれません。
+
+## ドキュメント
+
+[機能別の実行例](docs/src/index.md)と [API リファレンス](docs/src/api.md) を Documenter.jl で生成します。
+[画像チャット](docs/src/vision.md)、[一括埋め込み](docs/src/embed.md)、[読みを指定した音声認識](docs/src/transcribe.md)、
+[音声ストリーミング](docs/src/speech-stream.md)の例もあります。
+
+Julia 1.13 で以下を実行すると `docs/build/index.html` をブラウザーで開けます。ビルドに API キーは不要です。
+
+```sh
+julia --project=docs -e 'using Pkg; Pkg.instantiate(; workspace=true)'
+julia --project=docs docs/make.jl
+```
+
+GitHub Actions はプルリクエストでビルドを検証し、main とバージョンタグから `gh-pages` にデプロイします。
+公開時には GitHub Pages の配信元に `gh-pages` のルートを指定します。
 
 ## セットアップ
 
@@ -87,7 +104,7 @@ transcribe(c, "hello.wav"; keywords = ["Sarashina"])
 ## API 一覧
 
 エクスポートされている名前:`Client`, `SarashinaError`, `chat`, `chat_stream`, `content`,
-`guard`, `embed`, `rerank`, `translate`, `transcribe`, `speak`, `list_models`, `MODELS`。
+`image_part`, `guard`, `embed`, `rerank`, `translate`, `transcribe`, `speak`, `speak_stream`, `list_models`, `MODELS`。
 
 | 関数・型 | シグネチャ | 戻り値 |
 |---|---|---|
@@ -97,11 +114,13 @@ transcribe(c, "hello.wav"; keywords = ["Sarashina"])
 | `chat_stream` | `chat_stream(f, client, messages; kwargs...)` / `chat_stream(client, messages; kwargs...)` / `do chunk ... end` | `delta.content` を連結した `String` |
 | `content` | `content(resp)` | 最初の choice の本文 `String` |
 | `guard` | `guard(client, text; role="user", kwargs...)` | `(safe::Bool, categories::Vector{String}, raw::String)` |
-| `embed` | `embed(client, text; task_type, model=MODELS.embedding)` | 1536 次元 `Vector{Float64}` |
+| `image_part` | `image_part(path_or_bytes)` | PNG / JPEG の画像入力用の名前付きタプル |
+| `embed` | `embed(client, input; task_type, model=MODELS.embedding)` | 1536 次元、`MODELS.embedding_v` は 2560 次元。配列入力時は入力順のベクトル列 |
 | `rerank` | `rerank(client, query, documents; task_type="GENERAL_RETRIEVAL", query_instruction=nothing, model=MODELS.rerank)` | `[(document_id = ..., score = ...), ...]`(1 始まり、score 降順) |
 | `translate` | `translate(client, text; source_lang, target_lang, style=nothing)` | 翻訳文 `String` |
-| `transcribe` | `transcribe(client, wav; model=MODELS.asr, response_format="json", keywords=nothing, biasing_threshold=nothing)` | `json`/`text` は `String`、`verbose_json` は `Dict` |
+| `transcribe` | `transcribe(client, wav; model=MODELS.asr, response_format="json", keywords=nothing, keyword_readings=nothing, biasing_threshold=nothing)` | `json`/`text` は `String`、`verbose_json` は `Dict` |
 | `speak` | `speak(client, text; voice="ja_f_1", response_format="wav", speed=nothing, seed=nothing, path=nothing, model=MODELS.tts)` | 音声バイト列、`path` 指定時は保存先パス |
+| `speak_stream` | `speak_stream(f, client, text; stream_format="sse", response_format="wav", kwargs...)` | 音声を順次 `f` に渡し、SSE は使用量、生音声は `nothing` を返す |
 | `list_models` | `list_models(client)` | `Vector{String}` |
 | `MODELS` | `MODELS.nano` などの名前付きタプル | モデル ID の `String` |
 
@@ -114,12 +133,12 @@ transcribe(c, "hello.wav"; keywords = ["Sarashina"])
 
 ## 補足
 
-- **レート制限**: モデルごとの RPM 制限があります(guard / TTS は 6、mini / thinking / translate / ASR は 30、nano / embedding / rerank は 60)。
+- **レート制限**: モデルごとの RPM 制限があります(TTS は 30、思考モデル / translate / ASR / rerank は 60、nano / guard / embedding は 120)。
   `429` のときは `Retry-After` に従って、`500`/`502`/`503`/`504` のときは指数バックオフで自動的に再試行します(`Client(max_retries = 3)` で回数を変更)。`Client(read_idle_timeout = 120)` で無通信タイムアウト(秒)を指定できます。
-  ただし `chat_stream`(SSE)は再試行の対象外です。再試行が必要な場合は呼び出し側で処理してください。
+  ただし `chat_stream` と `speak_stream` は再試行の対象外です。再試行が必要な場合は呼び出し側で処理してください。
 - **エラー**: 2xx 以外は `SarashinaError(status, message)` を投げます。
-- **TTS と ASR のサンプルレート**: TTS 出力は 24kHz、ASR 入力は 16kHz・16bit PCM・モノラルが必須です。`transcribe` は 24kHz やステレオ、8/24/32bit PCM、32bit float の WAV を自動で 16kHz・16bit PCM・モノラルに変換します(線形補間)。
-- 料金や最大出力トークン数など、ドキュメントに記載がない情報は扱っていません。
+- **TTS と ASR のサンプルレート**: TTS 出力は opus が 48kHz、ほかは 24kHz、ASR 入力は 16kHz・16bit PCM・モノラルが必須です。`transcribe` は 24kHz やステレオ、8/24/32bit PCM、32bit float の WAV を自動で 16kHz・16bit PCM・モノラルに変換します(線形補間)。
+- `max_completion_tokens` は思考モデルで 1〜32,768、それ以外で 1〜8,000 です。
 
 ## テスト
 
@@ -129,7 +148,7 @@ julia --project=. -e 'using Pkg; Pkg.test()'
 
 - オフライン: 引数検証、ローカルのモックサーバーによるリクエスト/レスポンス形式・SSE・multipart・429/5xx リトライ・タイムアウトの検証。
 - 実 API: `SARASHINA_API_KEY` がある場合のみ実行されます。`.env` を読ませるため、プロジェクトルートから
-  `julia --project=. -e 'using Test; include("test/runtests.jl")'` で実行してください(TTS / Guard は 6 RPM に注意)。
+  `julia --project=. -e 'using Test; include("test/runtests.jl")'` で実行してください。
 
 ## ライセンス・免責
 
