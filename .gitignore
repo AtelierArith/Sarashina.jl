@@ -1,3 +1,6 @@
 .env
 /hello.wav
 /docs/build/
+
+# Other Julia versions resolve their own dependencies.
+/Manifest.toml
