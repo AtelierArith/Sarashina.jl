@@ -39,8 +39,8 @@ client = Client(api_key = "test-key", base_url = "http://127.0.0.1:$port/", max_
 
     @testset "auth header and models" begin
         with_mock(req -> json_response(Dict("object" => "list", "data" => [
-            Dict("id" => "sarashina3-mini"), Dict("id" => "sarashina3-nano")]))) do
-            @test list_models(client) == ["sarashina3-mini", "sarashina3-nano"]
+            Dict("id" => "sarashina3.2v-nano-thinking"), Dict("id" => "sarashina3-nano")]))) do
+            @test list_models(client) == ["sarashina3.2v-nano-thinking", "sarashina3-nano"]
             @test REQUESTS[end].method == "GET"
             @test REQUESTS[end].target == "/v1/models"
             @test REQUESTS[end].headers["Authorization"] == "Bearer test-key"
@@ -135,6 +135,37 @@ client = Client(api_key = "test-key", base_url = "http://127.0.0.1:$port/", max_
         end
     end
 
+    @testset "vision and batch embeddings" begin
+        part = image_part(UInt8[0xff, 0xd8, 0xff])
+        @test part.image_url.url == "data:image/jpeg;base64,/9j/"
+        @test_throws ArgumentError image_part(UInt8[0])
+        parts = [(type = "text", text = "何ですか"), part]
+        with_mock(req -> json_response(Dict())) do
+            chat(client, [(role = "user", content = parts)]; model = MODELS.nano_thinking,
+                 reasoning_effort = "low", max_completion_tokens = 32768)
+            p = last_json()
+            @test p["messages"][1]["content"][2]["image_url"]["url"] == part.image_url.url
+            @test p["model"] == "sarashina3.2v-nano-thinking"
+        end
+        @test_throws ArgumentError chat(client, [(role = "user", content = [part, part])]; model = MODELS.nano_thinking)
+        opts = (model = MODELS.embedding_v, task_type = "RETRIEVAL_DOCUMENT")
+        obj = (content = parts,)
+        with_mock(req -> json_response((data = [(index = 1, embedding = [2]), (index = 0, embedding = [1])],))) do
+            @test embed(client, ["文字", obj]; opts...) == [[1.0], [2.0]]
+            @test last_json()["input"][2]["content"][1]["text"] == "何ですか"
+        end
+        with_mock(req -> json_response((data = [(index = 0, embedding = [1])],))) do
+            @test embed(client, obj; opts...) == [1.0]
+            @test embed(client, ["a"]; opts...) == [[1.0]]
+            @test_throws ErrorException embed(client, ["a","b"]; opts...)
+        end
+        @test_throws ArgumentError embed(client, [obj]; task_type = "CLUSTERING")
+        @test_throws ArgumentError embed(client, fill("a", 65); opts...)
+        @test_throws ArgumentError embed(client, (content = [part, part],); opts...)
+        @test_throws ArgumentError chat(client, "hi"; model = MODELS.nano, reasoning_effort = "low")
+        @test_throws ArgumentError chat_stream(client, "hi"; model = MODELS.nano, max_completion_tokens = 8001)
+    end
+
     @testset "embeddings" begin
         with_mock(req -> json_response(Dict("data" => [Dict("index" => 0, "embedding" => [0.5, -1, 2])]))) do
             v = embed(client, "更級日記"; task_type = "RETRIEVAL_QUERY")
@@ -224,11 +255,44 @@ client = Client(api_key = "test-key", base_url = "http://127.0.0.1:$port/", max_
             body = String(copy(REQUESTS[end].body))
             @test occursin("[\"Sarashina\",\"音声認識\"]", body)   # JSON array string
             @test occursin("0.25", body)
+            transcribe(client, wav; keywords = "API,音声", keyword_readings = ["エーピーアイ", "オンセイ"])
+            body = String(copy(REQUESTS[end].body))
+            @test occursin("keyword_readings", body)
+            @test occursin(JSON.json(["エーピーアイ", "オンセイ"]), body)
+            @test_throws ArgumentError transcribe(client, wav; keyword_readings = ["テスト"])
+            @test_throws ArgumentError transcribe(client, wav; keywords = ["a"], keyword_readings = ["あ"])
+            @test_throws ArgumentError transcribe(client, wav; biasing_threshold = 0)
 
             path = joinpath(mktempdir(), "a.wav"); write(path, wav)
             @test transcribe(client, path) == "文字起こし"
         end
         @test_throws ArgumentError transcribe(client, zeros(UInt8, 2 * 1024 * 1024 + 1))
+    end
+
+    @testset "streaming speech" begin
+        delta = "event: speech.audio.delta\r\ndata: {\"type\":\"speech.audio.delta\",\"audio\":\"AQI=\"}\r\n\r\n"
+        done = "data: {\"type\":\"speech.audio.done\",\"usage\":{\"total_tokens\":42}}\n\n"
+        with_mock(req -> HTTP.Response(200, delta * delta * done)) do
+            out = IOBuffer()
+            usage = speak_stream(client, "こんにちは") do bytes
+                write(out, bytes)
+            end
+            @test take!(out) == UInt8[1,2,1,2]
+            @test usage["total_tokens"] == 42
+            @test last_json()["stream_format"] == "sse"
+        end
+        with_mock(req -> HTTP.Response(200, UInt8[2,3,4])) do
+            out = IOBuffer()
+            speak_stream(b -> write(out, b), client, "こんにちは"; stream_format = "audio", response_format = "pcm")
+            @test take!(out) == UInt8[2,3,4]
+            @test last_json()["stream_format"] == "audio"
+        end
+        for sse in (delta, "data: {\"type\":\"speech.audio.error\"}\n")
+            with_mock(req -> HTTP.Response(200, sse)) do
+                @test_throws ErrorException speak_stream(identity, client, "こんにちは")
+            end
+        end
+        @test_throws ArgumentError speak_stream(identity, client, "こんにちは"; response_format = "mp3")
     end
 
     @testset "errors" begin
@@ -310,4 +374,5 @@ client = Client(api_key = "test-key", base_url = "http://127.0.0.1:$port/", max_
     end
 end
 
+include("docs_examples.jl")
 close(server)

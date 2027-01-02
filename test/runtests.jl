@@ -5,8 +5,8 @@ using Sarashina: _parse_guard, MODELS
 @testset "Sarashina" begin
     @testset "model list covers docs.sarashina.ai/models" begin
         @test sort(collect(values(MODELS))) == sort([
-            "sarashina3.2-mini-thinking", "sarashina3-mini", "sarashina3-nano",
-            "sarashina3-guard", "sarashina3-embedding", "sarashina3-rerank",
+            "sarashina3.2-mini-thinking", "sarashina3.2v-nano-thinking", "sarashina3-nano",
+            "sarashina3-guard", "sarashina3-embedding", "sarashina3.2v-embedding", "sarashina3-rerank",
             "sarashina3.2-translate", "sarashina3.2-tts", "sarashina3.2-asr"])
     end
 
@@ -72,7 +72,7 @@ end
 
 include("mock_tests.jl")
 
-# Live API tests: run only when a key is available. Mind per-model RPM (TTS/Guard: 6).
+# Live API tests: run only when a key is available. Mind per-model RPM.
 using DotEnv
 const HAS_KEY = haskey(ENV, "SARASHINA_API_KEY") || haskey(DotEnv.config(), "SARASHINA_API_KEY")
 if HAS_KEY

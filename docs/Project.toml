@@ -1,0 +1,9 @@
+[deps]
+Documenter = "e30172f5-a6a5-5a46-863b-614d45cd2de4"
+Sarashina = "c95ce9fa-7772-446d-9379-6c97b2ee9e6c"
+
+[sources]
+Sarashina = {path = ".."}
+
+[compat]
+Documenter = "1"
